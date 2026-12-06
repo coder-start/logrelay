@@ -184,3 +184,31 @@ Stop containers without deleting persistent data:
 ```bash
 docker compose down
 ```
+
+## Query CLI (Day 3)
+
+Use the same private `.env` configuration as the consumer. No Kafka connection
+or running consumer is needed to query rows already stored in PostgreSQL.
+
+```bash
+# Latest 10 events by event time
+venv/bin/python -m src.query
+
+# Payments errors, at most 5 results
+venv/bin/python -m src.query --service payments --level ERROR --limit 5
+
+# Filter independently by service or level
+venv/bin/python -m src.query --service orders --limit 20
+venv/bin/python -m src.query --level warning --limit 10
+```
+
+Service filtering is an exact, case-sensitive match. Levels are case-insensitive
+on the CLI and matched exactly (ERROR does not include CRITICAL). Filters combine
+with AND. The limit must be positive and defaults to 10. Results are ordered by
+`event_timestamp DESC`, with event ID as a deterministic tie-breaker; this is
+producer event time, not database ingestion time.
+
+Output is one JSON object per line, including event fields, Kafka coordinates,
+and ingestion time. No matches produce empty stdout, a message on stderr, and
+exit status 0. Argument/configuration errors exit with 2; database errors exit
+with 1 without printing raw connection details. Query values are parameterized.
