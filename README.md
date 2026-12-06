@@ -212,3 +212,47 @@ Output is one JSON object per line, including event fields, Kafka coordinates,
 and ingestion time. No matches produce empty stdout, a message on stderr, and
 exit status 0. Argument/configuration errors exit with 2; database errors exit
 with 1 without printing raw connection details. Query values are parameterized.
+
+## Day 4: prove crash recovery and deduplication
+
+Start the local Kafka and PostgreSQL services, then run:
+
+```bash
+venv/bin/python -m scripts.verify_recovery
+```
+
+This integration experiment uses the actual producer, consumer, Kafka broker,
+and PostgreSQL database. It creates a unique one-partition test topic and consumer
+group, so existing `application-logs` consumers and their offsets are untouched.
+It reads the same private database configuration as the application.
+
+1. Produce one event at partition 0, offset 0.
+2. Run the consumer in a child process. A test-only wrapper intercepts its Kafka
+   commit call, which occurs after the PostgreSQL transaction commits, and sends
+   SIGKILL to that child. This deliberately bypasses graceful shutdown.
+3. Verify PostgreSQL contains one row while the consumer group has no committed
+   offset. Kafka reports a negative sentinel for this missing position.
+4. Restart the unmodified consumer with the same group. It rereads offset 0,
+   ignores the existing event ID, and commits next offset 1.
+5. Verify the database still has exactly one row with its original `ingested_at`.
+
+| Point | Database rows for the test topic | Committed next offset |
+|---|---:|---|
+| After the injected crash | 1 | None |
+| After restart/redelivery | 1 | 1 |
+
+A JSON summary and child-process traces are saved under ignored
+`logs/recovery-<run-id>/`. The script stops its child processes and removes its
+test topic and database rows; evidence files remain. A crash may temporarily
+leave a group member registered. The fault-injected child uses a six-second
+session timeout to keep this local experiment short; production configuration
+is unchanged.
+
+The result demonstrates at-least-once Kafka delivery with idempotent database
+inserts. It does not guarantee exactly-once execution for arbitrary external
+side effects. Existing unit tests cover insert/DB commit failures leaving Kafka
+offsets uncommitted. Run them separately with:
+
+```bash
+venv/bin/python -B -m unittest discover -s test -v
+```
