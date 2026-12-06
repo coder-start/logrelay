@@ -1,0 +1,14 @@
+# Local secrets; only the blank template belongs in Git.
+.env
+.env.*
+!.env.example
+
+# Local runtime data and Python environments.
+logs/
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+.DS_Store
