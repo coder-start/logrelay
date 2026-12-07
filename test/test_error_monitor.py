@@ -8,7 +8,7 @@ from unittest.mock import Mock, patch
 
 from confluent_kafka import KafkaException
 
-from src import error_monitor
+from src import dead_letter, error_monitor
 from src.events import LEVELS
 from test_events import valid_event
 
@@ -16,7 +16,7 @@ from test_events import valid_event
 class ErrorMonitorTests(unittest.TestCase):
     def run_monitor(self, payloads, failure=None, shutdown_signal=signal.SIGTERM, stop_after_commit=False):
         client = Mock()
-        handlers, committed_output = {}, []
+        handlers, committed_output, operations = {}, [], []
         pending = iter(enumerate(payloads))
         def poll(timeout):
             item = next(pending, None)
@@ -29,6 +29,7 @@ class ErrorMonitorTests(unittest.TestCase):
         client.poll.side_effect = poll
         output, errors = StringIO(), StringIO()
         def commit(**kwargs):
+            operations.append('kafka_commit')
             committed_output.append(output.getvalue())
             if failure == 'commit':
                 raise KafkaException('commit failed')
@@ -37,6 +38,10 @@ class ErrorMonitorTests(unittest.TestCase):
         client.commit.side_effect = commit
         real_print = print
         def printing(*args, **kwargs):
+            if args and str(args[0]).startswith('WARNING:'):
+                operations.append('warning')
+                if failure == 'warning_print':
+                    raise OSError('warning output unavailable')
             if failure == 'print' and args and str(args[0]).startswith('ALERT '):
                 raise BrokenPipeError('alert output unavailable')
             return real_print(*args, **kwargs)
@@ -51,7 +56,7 @@ class ErrorMonitorTests(unittest.TestCase):
         self.assertFalse(config['enable.auto.commit'])
         self.assertFalse(config['enable.auto.offset.store'])
         return SimpleNamespace(status=status, client=client, output=output.getvalue(),
-            errors=errors.getvalue(), committed_output=committed_output)
+            errors=errors.getvalue(), committed_output=committed_output, operations=operations)
 
     def payload(self, level='ERROR'):
         event = valid_event()
@@ -83,13 +88,15 @@ class ErrorMonitorTests(unittest.TestCase):
         self.assertEqual(len(result.output.splitlines()), 1)
         self.assertEqual(json.loads(result.output[6:])['message'], event['message'])
 
-    def test_invalid_record_warns_and_commits_without_alert(self):
+    def test_invalid_record_warns_and_commits_without_alert_or_dlq(self):
         for payload in (None, b'null', b'[]', b'{}', b'bad json', b'\xff'):
-            with self.subTest(payload=payload):
+            with self.subTest(payload=payload), patch.object(dead_letter, 'Producer', side_effect=AssertionError('monitor must not publish to DLQ')) as producer:
                 result = self.run_monitor([payload])
+                producer.assert_not_called()
                 self.assertEqual(result.status, 0)
                 self.assertEqual(result.output, '')
                 result.client.commit.assert_called_once()
+                self.assertEqual(result.operations, ['warning', 'kafka_commit'])
                 self.assertFalse(result.client.commit.call_args.kwargs['asynchronous'])
                 self.assertIn('WARNING: skipping invalid event', result.errors)
                 self.assertIn('partition=0 offset=0', result.errors)
@@ -109,6 +116,14 @@ class ErrorMonitorTests(unittest.TestCase):
         result.client.poll.assert_called_once()
         self.assertEqual(result.output, '')
         self.assertIn('WARNING: skipping invalid event', result.errors)
+
+    def test_warning_output_failure_stops_without_committing(self):
+        result = self.run_monitor([b'{}', self.payload()], failure='warning_print')
+        self.assertEqual(result.status, 1)
+        self.assertEqual(result.operations, ['warning'])
+        result.client.commit.assert_not_called()
+        result.client.poll.assert_called_once()
+        self.assertEqual(result.output, '')
 
     def test_print_failure_does_not_commit(self):
         result = self.run_monitor([self.payload()], failure='print')

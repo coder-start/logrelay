@@ -169,9 +169,11 @@ exactly six fields:
 | `message` | Nonempty, non-whitespace string |
 
 Invalid records produce a warning with group/topic/partition/offset and reason.
-Both consumers synchronously commit that invalid record's offset and continue,
-without storing it in PostgreSQL or printing an alert. Restarting the same group
-resumes after skipped records. Dead-letter preservation is a later step.
+The storage consumer alone publishes them to `application-logs-dlq`, waits for
+Kafka acknowledgment, then commits its source offset and continues. If DLQ
+publication fails or times out, storage does not commit the invalid record.
+The error monitor warns, commits its own offset, and continues without publishing
+to the DLQ. Invalid records are not inserted into PostgreSQL or printed as alerts.
 
 ```bash
 venv/bin/python -B -m unittest discover -s test -v
@@ -299,24 +301,72 @@ terminal output is not durable notification storage.
 The first run reads retained history (`earliest`); restarts resume from this
 group's committed offsets. Old ERROR events can therefore alert on first use.
 SIGINT/SIGTERM finish the current iteration before closing. Invalid events are
-warned about, committed, and skipped, matching the storage consumer's behavior.
+warned about, committed, and skipped by the monitor. Storage alone preserves
+rejections in the DLQ before advancing its independent group offset.
 
 Connection, topic, and group may be overridden with `--bootstrap-servers`,
 `--topic`, and `--group-id`. Separate groups let storage and monitoring stop,
-restart, and catch up independently. Dead-letter handling remains a later step.
+restart, and catch up independently. The monitor does not depend on DLQ availability.
 
-## Day 6: warn and skip invalid records (before DLQ)
+## Day 6: dead-letter handling
 
-Decoding and event-contract errors are handled inside each consumer loop:
-print a warning to stderr, synchronously commit that record's next offset,
-and continue. Valid records after the bad input can now be processed.
-Malformed JSON, invalid UTF-8, null values, and invalid event fields all use this
-policy. Rejected records are not stored separately and do not produce alerts.
-They remain in the source Kafka topic only until normal retention removes them;
-replaying them requires a new group or explicitly resetting offsets.
+Storage uses acknowledged DLQ publication. The error monitor retains warn-and-skip
+so the same invalid source record is archived by only one processing group.
+Re-run the topic initializer on an existing setup to create the new topic:
 
-Only bad-input errors are skipped. Database failures, alert-output failures,
-warning-output failures, Kafka fetch errors, and offset-commit failures still stop
-processing. In particular, a failed commit while skipping a bad record must stop
-before the next record is processed. Valid storage records retain the original
-DB-commit-before-Kafka-commit sequence. No dead-letter topic is added yet.
+```bash
+docker compose run --rm kafka-init
+```
+
+`application-logs-dlq` has one partition and replication factor 1 for this local
+single-broker setup. Only the storage consumer publishes to it. Run both consumers
+as usual:
+
+```bash
+venv/bin/python -m src.storage_consumer
+venv/bin/python -m src.error_monitor
+```
+
+For malformed JSON, invalid UTF-8, null payloads, or event-contract failures,
+the storage consumer:
+
+1. Print a warning with the source position and reason.
+2. Publish a rejection envelope through `src/dead_letter.py` using `acks=all`.
+3. Wait for a successful delivery callback with a bounded wait.
+4. Only then commit the source record's next offset and continue.
+
+A queueing error, delivery error, timeout, or missing delivery report stops storage
+without committing the invalid source record. The monitor instead warns, commits
+its own offset, and continues, even if the DLQ is unavailable. These group offsets
+are independent: monitor progress does not advance storage's position. If storage
+is down, DLQ publication waits until storage reads the record, subject to source
+retention. Failed source offset commits stop either consumer. Valid database
+records still follow DB commit → Kafka commit. Database and alert-output failures
+do not go to the DLQ.
+
+The envelope includes `source_topic`, `source_partition`, `source_offset`,
+`consumer_group`, `failed_at` (UTC), `error_type`, `error`, `raw_value_base64`, and
+`raw_key_base64`. Base64 preserves arbitrary original bytes; JSON null means a
+Kafka null value, while an empty string means zero bytes. Original headers are
+not included in this version.
+
+The Kafka key is a stable JSON array `[group, topic, partition, offset]`. It
+identifies repeat attempts but does not deduplicate records. A crash after DLQ
+acknowledgment and before committing the source can create another DLQ entry on
+restart. Only the storage group archives validation failures; the monitor's
+warn-and-skip path does not create a second DLQ entry. Single ownership removes
+cross-group duplication, not the acknowledgment/offset-commit crash window.
+
+Inspect retained rejections (Ctrl+C to stop):
+
+```bash
+docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh \
+  --bootstrap-server kafka:19092 --topic application-logs-dlq --from-beginning
+```
+
+The storage consumer supports `--dlq-topic` to choose another DLQ (create it
+first); the error monitor has no DLQ option. Storage source and DLQ topic
+names must differ to avoid publishing invalid envelopes back to their own source.
+Records previously committed by warn-and-skip are not automatically backfilled;
+a fresh group or offset reset can reread them while they remain retained.
+Dedicated inspection/replay tooling remains Day 7.

@@ -39,11 +39,11 @@ services:
         condition: service_healthy
     entrypoint: ["/bin/sh", "-ec"]
     command:
-      - >-
-        /opt/kafka/bin/kafka-topics.sh
-        --bootstrap-server kafka:19092
-        --create --if-not-exists
-        --topic application-logs --partitions 2 --replication-factor 1
+      - |
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:19092 \
+          --create --if-not-exists --topic application-logs --partitions 2 --replication-factor 1
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:19092 \
+          --create --if-not-exists --topic application-logs-dlq --partitions 1 --replication-factor 1
 
   postgres:
     image: postgres:18.7
