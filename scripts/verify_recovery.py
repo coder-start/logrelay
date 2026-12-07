@@ -27,9 +27,9 @@ ROOT = Path(__file__).resolve().parents[1]
 CRASH_CHILD = '''
 import os
 import signal
-from src import consumer
+from src import storage_consumer
 
-RealConsumer = consumer.Consumer
+RealConsumer = storage_consumer.Consumer
 
 class CrashBeforeOffsetCommit:
     def __init__(self, configuration):
@@ -45,8 +45,8 @@ class CrashBeforeOffsetCommit:
         print('FAULT: PostgreSQL committed; sending SIGKILL before Kafka offset commit.', flush=True)
         os.kill(os.getpid(), signal.SIGKILL)
 
-consumer.Consumer = CrashBeforeOffsetCommit
-raise SystemExit(consumer.main())
+storage_consumer.Consumer = CrashBeforeOffsetCommit
+raise SystemExit(storage_consumer.main())
 '''
 
 
@@ -123,7 +123,7 @@ def main():
         print('PASS: SIGKILL after DB commit left one durable row and no committed Kafka offset.', flush=True)
 
         with (folder / 'restarted-consumer.txt').open('w') as trace:
-            restarted = subprocess.Popen([sys.executable, '-B', '-m', 'src.consumer', *consumer_args],
+            restarted = subprocess.Popen([sys.executable, '-B', '-m', 'src.storage_consumer', *consumer_args],
                                          cwd=ROOT, stdout=trace, stderr=subprocess.STDOUT)
             deadline = time.monotonic() + 45
             while time.monotonic() < deadline:

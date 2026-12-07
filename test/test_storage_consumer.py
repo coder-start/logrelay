@@ -9,7 +9,7 @@ from unittest.mock import MagicMock, Mock, patch
 from confluent_kafka import KafkaException
 import psycopg
 
-from src import consumer
+from src import storage_consumer
 from test_events import valid_event
 
 
@@ -48,13 +48,13 @@ class ConsumerStorageTests(unittest.TestCase):
         connection.commit.side_effect = db_commit
         client.commit.side_effect = kafka_commit
         output, errors = StringIO(), StringIO()
-        with patch.object(consumer, 'Consumer', return_value=client) as factory, \
-             patch.object(consumer.psycopg, 'connect', return_value=context), \
-             patch.object(consumer.signal, 'signal', side_effect=lambda number, handler:handlers.update({number:handler})), \
-             patch.object(consumer, 'database_options', return_value={'conninfo': 'postgresql://test/test'}), \
-             patch('sys.argv', ['consumer']), \
+        with patch.object(storage_consumer, 'Consumer', return_value=client) as factory, \
+             patch.object(storage_consumer.psycopg, 'connect', return_value=context), \
+             patch.object(storage_consumer.signal, 'signal', side_effect=lambda number, handler:handlers.update({number:handler})), \
+             patch.object(storage_consumer, 'database_options', return_value={'conninfo': 'postgresql://test/test'}), \
+             patch('sys.argv', ['storage_consumer']), \
              redirect_stdout(output), redirect_stderr(errors):
-            status = consumer.main()
+            status = storage_consumer.main()
         client.close.assert_called_once()
         context.__exit__.assert_called_once()
         self.assertFalse(factory.call_args.args[0]['enable.auto.commit'])
@@ -115,9 +115,9 @@ class ConsumerStorageTests(unittest.TestCase):
         self.assertIn('offset=1', result.errors)
 
     def test_unavailable_database_exits_before_starting_kafka_consumer(self):
-        with patch.object(consumer.psycopg, 'connect', side_effect=psycopg.OperationalError('unavailable')), \
-             patch.object(consumer, 'Consumer') as factory, patch.object(consumer.signal, 'signal'), \
-             patch.object(consumer, 'database_options', return_value={'conninfo': 'postgresql://test/test'}), \
-             patch('sys.argv', ['consumer']), redirect_stderr(StringIO()):
-            self.assertEqual(consumer.main(), 1)
+        with patch.object(storage_consumer.psycopg, 'connect', side_effect=psycopg.OperationalError('unavailable')), \
+             patch.object(storage_consumer, 'Consumer') as factory, patch.object(storage_consumer.signal, 'signal'), \
+             patch.object(storage_consumer, 'database_options', return_value={'conninfo': 'postgresql://test/test'}), \
+             patch('sys.argv', ['storage_consumer']), redirect_stderr(StringIO()):
+            self.assertEqual(storage_consumer.main(), 1)
         factory.assert_not_called()

@@ -49,7 +49,7 @@ Use separate migrations for future schema changes.
 Start the consumer:
 
 ```bash
-venv/bin/python -m src.consumer
+venv/bin/python -m src.storage_consumer
 ```
 
 The consumer automatically reads the project-root `.env` file. Shell/deployment
@@ -132,9 +132,9 @@ Two consumers in the same group share partitions:
 
 ```bash
 # Terminal A
-venv/bin/python -m src.consumer --group-id logrelay-storage-demo
+venv/bin/python -m src.storage_consumer --group-id logrelay-storage-demo
 # Terminal B
-venv/bin/python -m src.consumer --group-id logrelay-storage-demo
+venv/bin/python -m src.storage_consumer --group-id logrelay-storage-demo
 ```
 
 With two partitions, each member can own one. The producer key is
@@ -145,7 +145,7 @@ so equal record counts are not guaranteed. Ordering is per partition.
 A new consumer group replays retained records; existing event IDs are skipped:
 
 ```bash
-venv/bin/python -m src.consumer --group-id logrelay-postgres-replay-1
+venv/bin/python -m src.storage_consumer --group-id logrelay-postgres-replay-1
 ```
 
 `auto.offset.reset=earliest` applies only when there is no valid committed offset.
@@ -256,3 +256,50 @@ offsets uncommitted. Run them separately with:
 ```bash
 venv/bin/python -B -m unittest discover -s test -v
 ```
+
+## Day 5: independent error monitoring
+
+Run the storage consumer and error monitor in separate terminals:
+
+```bash
+# Terminal 1: every valid event goes to PostgreSQL
+venv/bin/python -m src.storage_consumer
+```
+
+```bash
+# Terminal 2: alerts for ERROR events only
+venv/bin/python -m src.error_monitor
+```
+
+Both subscribe to `application-logs` but use independent groups:
+`logrelay-postgres` for storage and `logrelay-error-monitor` for monitoring.
+Do not give the monitor the storage group's ID: members of one group share
+partitions instead of independently reading the stream. The monitor has no
+database dependency and can run while PostgreSQL/storage is unavailable.
+
+Generate INFO and ERROR records:
+
+```bash
+venv/bin/python -m src.producer --service orders --level INFO --message "Order created"
+venv/bin/python -m src.producer --service payments --level ERROR --message "Payment provider timed out"
+```
+
+The monitor writes one `ALERT {json}` line to stdout per ERROR event, including
+its ID, timestamp, service, instance, severity, and message. Startup/shutdown
+and error messages go to stderr. Embedded message newlines are JSON-escaped.
+CRITICAL and other non-ERROR levels do not alert in this version.
+
+Every valid event advances the monitor's offset after processing, including
+non-error events that are deliberately ignored. ERROR offsets are committed
+synchronously only after the alert has been printed and stdout flushed. Output
+and Kafka commits are not atomic: a crash can cause an alert to repeat, and
+terminal output is not durable notification storage.
+
+The first run reads retained history (`earliest`); restarts resume from this
+group's committed offsets. Old ERROR events can therefore alert on first use.
+SIGINT/SIGTERM finish the current iteration before closing. Invalid events stop
+the monitor without committing them, matching the storage consumer's behavior.
+
+Connection, topic, and group may be overridden with `--bootstrap-servers`,
+`--topic`, and `--group-id`. Separate groups let storage and monitoring stop,
+restart, and catch up independently. Dead-letter handling remains a later step.
