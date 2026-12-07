@@ -109,8 +109,21 @@ A Kafka commit failure also stops processing; the already-committed database row
 can be seen again on restart.
 
 `event_id` is the primary key. `ON CONFLICT (event_id) DO NOTHING` keeps the first
-stored row and lets duplicate deliveries advance their offsets after a successful
-DB transaction. Reusing an event ID for different content does not overwrite it.
+stored row. If the insert does nothing, storage reads the existing row and compares
+its timestamp, service, instance, severity, and message. Matching content is a safe
+replay: commit the DB transaction and advance the Kafka offset. Equivalent timestamp
+instants in different timezones match. Kafka coordinates and ingestion time are
+excluded because a replay can arrive at another offset.
+
+Different content raises `EventIdConflictError`. Storage rolls back that attempt,
+publishes the incoming record to the DLQ with changed field names in the reason,
+then commits the source offset only after DLQ acknowledgment. The original row and
+`ingested_at` remain unchanged. DLQ failure leaves the source offset uncommitted.
+The reason does not echo stored/incoming field values; the DLQ still preserves the
+incoming raw bytes. A failed lookup or a missing existing row is treated as a
+storage failure, not automatically dead-lettered. Concurrent inserts are resolved
+by the unique index before checking the winning row in a separate READ COMMITTED
+statement; the comparison holds a shared row lock until the transaction ends.
 The unique `(kafka_topic, kafka_partition, kafka_offset)` constraint separately
 rejects a different event claiming an existing Kafka position; this is an error,
 not silently ignored.
@@ -142,7 +155,7 @@ With two partitions, each member can own one. The producer key is
 and `payments:payments-1` to partition 0. Different keys may share a partition,
 so equal record counts are not guaranteed. Ordering is per partition.
 
-A new consumer group replays retained records; existing event IDs are skipped:
+A new consumer group replays retained records; matching existing events are skipped:
 
 ```bash
 venv/bin/python -m src.storage_consumer --group-id logrelay-postgres-replay-1
@@ -236,7 +249,7 @@ It reads the same private database configuration as the application.
 3. Verify PostgreSQL contains one row while the consumer group has no committed
    offset. Kafka reports a negative sentinel for this missing position.
 4. Restart the unmodified consumer with the same group. It rereads offset 0,
-   ignores the existing event ID, and commits next offset 1.
+   verifies the existing event matches, and commits next offset 1.
 5. Verify the database still has exactly one row with its original `ingested_at`.
 
 | Point | Database rows for the test topic | Committed next offset |
@@ -341,8 +354,10 @@ its own offset, and continues, even if the DLQ is unavailable. These group offse
 are independent: monitor progress does not advance storage's position. If storage
 is down, DLQ publication waits until storage reads the record, subject to source
 retention. Failed source offset commits stop either consumer. Valid database
-records still follow DB commit → Kafka commit. Database and alert-output failures
-do not go to the DLQ.
+records still follow DB commit → Kafka commit. A reused event ID with changed
+logical content is also dead-lettered as `EventIdConflictError`. Other database
+and alert-output failures do not go to the DLQ. The error monitor does not query
+PostgreSQL and therefore does not detect event-ID content conflicts.
 
 The envelope includes `source_topic`, `source_partition`, `source_offset`,
 `consumer_group`, `failed_at` (UTC), `error_type`, `error`, `raw_value_base64`, and

@@ -1,6 +1,7 @@
 """Store validated Kafka logs in PostgreSQL, then commit their offsets."""
 
 import argparse
+from datetime import datetime
 import json
 import signal
 import sys
@@ -19,6 +20,41 @@ INSERT_LOG = """
     ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
     ON CONFLICT (event_id) DO NOTHING
 """
+
+
+class EventIdConflictError(EventValidationError):
+    """An existing event ID was reused with different logical content."""
+
+
+def store_log(connection, event, message):
+    """Insert or verify a replay. The caller owns transaction commit/rollback."""
+    cursor = connection.execute(INSERT_LOG, (
+        event['event_id'], event['timestamp'], event['service'],
+        event['instance_id'], event['level'], event['message'],
+        message.topic(), message.partition(), message.offset(),
+    ))
+    if cursor.rowcount:
+        return True
+
+    # The unique index resolves concurrent inserts first. A separate SELECT under
+    # READ COMMITTED can then see the winning transaction's committed row.
+    existing = connection.execute(
+        """SELECT event_timestamp, service, instance_id, level, message
+           FROM logs WHERE event_id=%s FOR SHARE""",
+        (event['event_id'],),
+    ).fetchone()
+    if existing is None:
+        # A concurrent deletion or unexpected state is not proof of bad input.
+        raise psycopg.OperationalError('Unable to verify an existing event; retry after recovery')
+    expected = (datetime.fromisoformat(event['timestamp']), event['service'],
+                event['instance_id'], event['level'], event['message'])
+    fields = ('timestamp', 'service', 'instance_id', 'level', 'message')
+    changed = [name for name, saved, incoming in zip(fields, existing, expected) if saved != incoming]
+    if changed:
+        raise EventIdConflictError(
+            f"event_id already exists with different content; changed fields: {', '.join(changed)}"
+        )
+    return False
 
 
 def main():
@@ -71,7 +107,10 @@ def main():
                 value = message.value()
                 try:
                     event = validate_event(json.loads(value.decode('utf-8')) if value is not None else None)
+                    inserted = store_log(connection, event, message)
                 except (UnicodeDecodeError, json.JSONDecodeError, EventValidationError) as exc:
+                    if isinstance(exc, EventIdConflictError):
+                        connection.rollback()
                     print(
                         f'WARNING: invalid event group={args.group_id} '
                         f'topic={message.topic()} partition={message.partition()} '
@@ -81,16 +120,11 @@ def main():
                     dead_letter.publish(message, args.group_id, exc)
                     consumer.commit(message=message, asynchronous=False)
                     continue
-                cursor = connection.execute(INSERT_LOG, (
-                    event['event_id'], event['timestamp'], event['service'],
-                    event['instance_id'], event['level'], event['message'],
-                    message.topic(), message.partition(), message.offset(),
-                ))
                 connection.commit()
                 # Kafka progress advances only after PostgreSQL commits successfully.
                 # A redelivered event_id is already durable and can be acknowledged.
                 consumer.commit(message=message, asynchronous=False)
-                action = 'Stored' if cursor.rowcount else 'Already stored'
+                action = 'Stored' if inserted else 'Already stored'
                 print(
                     f'{action} topic={message.topic()} partition={message.partition()} '
                     f'offset={message.offset()}',
