@@ -168,9 +168,10 @@ exactly six fields:
 | `level` | DEBUG, INFO, WARNING, ERROR, CRITICAL |
 | `message` | Nonempty, non-whitespace string |
 
-Invalid records stop processing with topic/partition/offset details, without
-inserting or committing that record. Restarting encounters it again; dead-letter
-handling is a later step.
+Invalid records produce a warning with group/topic/partition/offset and reason.
+Both consumers synchronously commit that invalid record's offset and continue,
+without storing it in PostgreSQL or printing an alert. Restarting the same group
+resumes after skipped records. Dead-letter preservation is a later step.
 
 ```bash
 venv/bin/python -B -m unittest discover -s test -v
@@ -297,9 +298,25 @@ terminal output is not durable notification storage.
 
 The first run reads retained history (`earliest`); restarts resume from this
 group's committed offsets. Old ERROR events can therefore alert on first use.
-SIGINT/SIGTERM finish the current iteration before closing. Invalid events stop
-the monitor without committing them, matching the storage consumer's behavior.
+SIGINT/SIGTERM finish the current iteration before closing. Invalid events are
+warned about, committed, and skipped, matching the storage consumer's behavior.
 
 Connection, topic, and group may be overridden with `--bootstrap-servers`,
 `--topic`, and `--group-id`. Separate groups let storage and monitoring stop,
 restart, and catch up independently. Dead-letter handling remains a later step.
+
+## Day 6: warn and skip invalid records (before DLQ)
+
+Decoding and event-contract errors are handled inside each consumer loop:
+print a warning to stderr, synchronously commit that record's next offset,
+and continue. Valid records after the bad input can now be processed.
+Malformed JSON, invalid UTF-8, null values, and invalid event fields all use this
+policy. Rejected records are not stored separately and do not produce alerts.
+They remain in the source Kafka topic only until normal retention removes them;
+replaying them requires a new group or explicitly resetting offsets.
+
+Only bad-input errors are skipped. Database failures, alert-output failures,
+warning-output failures, Kafka fetch errors, and offset-commit failures still stop
+processing. In particular, a failed commit while skipping a bad record must stop
+before the next record is processed. Valid storage records retain the original
+DB-commit-before-Kafka-commit sequence. No dead-letter topic is added yet.

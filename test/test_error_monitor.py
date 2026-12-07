@@ -83,21 +83,32 @@ class ErrorMonitorTests(unittest.TestCase):
         self.assertEqual(len(result.output.splitlines()), 1)
         self.assertEqual(json.loads(result.output[6:])['message'], event['message'])
 
-    def test_invalid_record_stops_without_alert_or_commit(self):
+    def test_invalid_record_warns_and_commits_without_alert(self):
         for payload in (None, b'null', b'[]', b'{}', b'bad json', b'\xff'):
             with self.subTest(payload=payload):
                 result = self.run_monitor([payload])
-                self.assertEqual(result.status, 1)
+                self.assertEqual(result.status, 0)
                 self.assertEqual(result.output, '')
-                result.client.commit.assert_not_called()
+                result.client.commit.assert_called_once()
+                self.assertFalse(result.client.commit.call_args.kwargs['asynchronous'])
+                self.assertIn('WARNING: skipping invalid event', result.errors)
                 self.assertIn('partition=0 offset=0', result.errors)
 
-    def test_bad_record_does_not_advance_to_later_record(self):
+    def test_valid_invalid_valid_warns_then_alerts_and_commits_all(self):
         result = self.run_monitor([self.payload('INFO'), b'{}', self.payload()])
+        self.assertEqual(result.status, 0)
+        self.assertEqual([call.kwargs['message'].offset() for call in result.client.commit.call_args_list], [0, 1, 2])
+        self.assertEqual(len(result.output.splitlines()), 1)
+        self.assertEqual(json.loads(result.output[6:])['level'], 'ERROR')
+        self.assertIn('offset=1', result.errors)
+
+    def test_invalid_record_commit_failure_stops_before_later_record(self):
+        result = self.run_monitor([b'{}', self.payload()], failure='commit')
         self.assertEqual(result.status, 1)
         result.client.commit.assert_called_once()
+        result.client.poll.assert_called_once()
         self.assertEqual(result.output, '')
-        self.assertIn('offset=1', result.errors)
+        self.assertIn('WARNING: skipping invalid event', result.errors)
 
     def test_print_failure_does_not_commit(self):
         result = self.run_monitor([self.payload()], failure='print')

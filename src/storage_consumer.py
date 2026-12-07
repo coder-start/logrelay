@@ -67,10 +67,14 @@ def main():
                 try:
                     event = validate_event(json.loads(value.decode('utf-8')) if value is not None else None)
                 except (UnicodeDecodeError, json.JSONDecodeError, EventValidationError) as exc:
-                    raise EventValidationError(
-                        f'Invalid event topic={message.topic()} partition={message.partition()} '
-                        f'offset={message.offset()}: {exc}'
-                    ) from exc
+                    print(
+                        f'WARNING: skipping invalid event group={args.group_id} '
+                        f'topic={message.topic()} partition={message.partition()} '
+                        f'offset={message.offset()} reason={str(exc)!r}',
+                        file=sys.stderr, flush=True,
+                    )
+                    consumer.commit(message=message, asynchronous=False)
+                    continue
                 cursor = connection.execute(INSERT_LOG, (
                     event['event_id'], event['timestamp'], event['service'],
                     event['instance_id'], event['level'], event['message'],

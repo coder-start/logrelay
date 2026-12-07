@@ -95,24 +95,38 @@ class ConsumerStorageTests(unittest.TestCase):
         self.assertEqual(result.status, 1)
         self.assertEqual(result.operations, ['insert', 'db_commit', 'kafka_commit'])
 
-    def test_invalid_records_are_neither_inserted_nor_committed(self):
+    def test_invalid_records_warn_and_commit_without_database_writes(self):
         malformed = valid_event()
         malformed['level'] = 'BAD'
         for payload in (b'bad json', b'\xff', b'null', b'[]', b'{}', None, json.dumps(malformed).encode()):
             with self.subTest(payload=payload):
                 result = self.run_consumer([payload])
-                self.assertEqual(result.status, 1)
+                self.assertEqual(result.status, 0)
                 result.connection.execute.assert_not_called()
-                result.client.commit.assert_not_called()
+                result.connection.commit.assert_not_called()
+                result.client.commit.assert_called_once()
+                self.assertFalse(result.client.commit.call_args.kwargs['asynchronous'])
+                self.assertIn('WARNING: skipping invalid event', result.errors)
                 self.assertIn('topic=application-logs partition=0 offset=0', result.errors)
 
-    def test_bad_record_stops_before_later_record(self):
-        good = json.dumps(valid_event()).encode()
-        result = self.run_consumer([good, b'{}', good])
-        self.assertEqual(result.status, 1)
-        result.connection.execute.assert_called_once()
-        result.client.commit.assert_called_once()
+    def test_valid_invalid_valid_stores_both_valid_records_and_commits_all(self):
+        first = valid_event()
+        last = dict(first, event_id='a25672ec-127c-4c3f-bf04-7bb269c62d32')
+        result = self.run_consumer([json.dumps(first).encode(), b'{}', json.dumps(last).encode()])
+        self.assertEqual(result.status, 0)
+        self.assertEqual(result.connection.execute.call_count, 2)
+        self.assertEqual(result.connection.commit.call_count, 2)
+        self.assertEqual([values[-1] for values in result.parameters], [0, 2])
+        self.assertEqual([call.kwargs['message'].offset() for call in result.client.commit.call_args_list], [0, 1, 2])
         self.assertIn('offset=1', result.errors)
+
+    def test_invalid_record_commit_failure_stops_before_later_record(self):
+        result = self.run_consumer([b'{}', json.dumps(valid_event()).encode()], failure='kafka_commit')
+        self.assertEqual(result.status, 1)
+        result.connection.execute.assert_not_called()
+        result.client.commit.assert_called_once()
+        result.client.poll.assert_called_once()
+        self.assertIn('WARNING: skipping invalid event', result.errors)
 
     def test_unavailable_database_exits_before_starting_kafka_consumer(self):
         with patch.object(storage_consumer.psycopg, 'connect', side_effect=psycopg.OperationalError('unavailable')), \
